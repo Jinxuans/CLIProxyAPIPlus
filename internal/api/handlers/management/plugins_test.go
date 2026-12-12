@@ -3,7 +3,6 @@ package management
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"html"
 	"net/http"
 	"net/http/httptest"
@@ -14,10 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/pluginhost"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"gopkg.in/yaml.v3"
 )
 
@@ -122,6 +123,7 @@ func TestListPluginsIncludesScannedAndConfiguredPlugins(t *testing.T) {
 			Enabled          bool   `json:"enabled"`
 			EffectiveEnabled bool   `json:"effective_enabled"`
 			SupportsOAuth    bool   `json:"supports_oauth"`
+			OAuthProvider    string `json:"oauth_provider"`
 			Logo             string `json:"logo"`
 			ConfigFields     []any  `json:"config_fields"`
 			Menus            []any  `json:"menus"`
@@ -154,7 +156,12 @@ func TestListPluginsIncludesScannedAndConfiguredPlugins(t *testing.T) {
 			EffectiveEnabled: item.EffectiveEnabled,
 			Path:             item.Path,
 		}
-		if item.Registered || item.SupportsOAuth || item.Logo != "" || len(item.ConfigFields) != 0 || len(item.Menus) != 0 {
+		if item.Registered ||
+			item.SupportsOAuth ||
+			item.OAuthProvider != "" ||
+			item.Logo != "" ||
+			len(item.ConfigFields) != 0 ||
+			len(item.Menus) != 0 {
 			t.Fatalf("unregistered plugin entry has runtime fields: %#v", item)
 		}
 	}
@@ -164,6 +171,172 @@ func TestListPluginsIncludesScannedAndConfiguredPlugins(t *testing.T) {
 	if got, ok := entries["configured-only"]; !ok || !got.Configured || got.Enabled || got.EffectiveEnabled || got.Path != "" {
 		t.Fatalf("configured-only entry = %#v, exists=%v", got, ok)
 	}
+}
+
+func TestListPluginsRuntimePriority(t *testing.T) {
+	t.Parallel()
+
+	pluginsDir := writeManagementPluginFile(t, "scanned")
+	archDir := filepath.Join(pluginsDir, runtime.GOOS, runtime.GOARCH)
+	discoveredConfiguredPath := filepath.Join(archDir, "discovered-configured"+managementPluginExtension(runtime.GOOS))
+	if errWrite := os.WriteFile(discoveredConfiguredPath, []byte("x"), 0o644); errWrite != nil {
+		t.Fatalf("WriteFile(%s) error = %v", discoveredConfiguredPath, errWrite)
+	}
+
+	host := pluginhost.New()
+	host.RegisterPluginForTest("registered", pluginapi.Plugin{})
+	host.RegisterPluginWithPriorityForTest("zero-priority", 0, pluginapi.Plugin{})
+	host.RegisterPluginWithPriorityForTest("negative-priority", -5, pluginapi.Plugin{})
+
+	enabled := true
+	disabled := false
+	h := &Handler{
+		cfg: &config.Config{
+			Plugins: config.PluginsConfig{
+				Enabled: true,
+				Dir:     pluginsDir,
+				Configs: map[string]config.PluginInstanceConfig{
+					"registered":            {Enabled: &enabled, Priority: 99},
+					"zero-priority":         {Enabled: &enabled, Priority: 50},
+					"negative-priority":     {Enabled: &disabled, Priority: 10},
+					"configured-only":       {Enabled: &enabled, Priority: 42},
+					"discovered-configured": {Enabled: &disabled, Priority: 24},
+				},
+			},
+		},
+		pluginHost: host,
+	}
+
+	router := gin.New()
+	v8 := router.Group("/v8/management", func(c *gin.Context) {
+		c.Set(ConfigV8ContextKey, true)
+		c.Next()
+	})
+	v8.GET("/plugins", h.ListPlugins)
+	router.GET("/v0/management/plugins", h.ListPlugins)
+
+	directV8Router := gin.New()
+	directV8Router.GET("/v8/management/plugins", h.ListPlugins)
+
+	fetchEntries := func(t *testing.T, srv http.Handler, path string) map[string]ojson.Result {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK || !ojson.ValidBytes(rec.Body.Bytes()) {
+			t.Fatalf("GET %s status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+		plugins := ojson.Parse(rec.Body.String()).Get("plugins")
+		if !plugins.IsArray() {
+			t.Fatalf("GET %s missing plugins array: %s", path, rec.Body.String())
+		}
+		out := make(map[string]ojson.Result, len(plugins.Array()))
+		for _, item := range plugins.Array() {
+			out[item.Get("id").String()] = item
+		}
+		return out
+	}
+
+	for _, tc := range []struct {
+		name string
+		srv  http.Handler
+	}{
+		{name: "v8-context", srv: router},
+		{name: "v8-direct-path", srv: directV8Router},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entries := fetchEntries(t, tc.srv, "/v8/management/plugins")
+			for id, want := range map[string]int64{
+				"registered":        1,
+				"zero-priority":     0,
+				"negative-priority": -5,
+			} {
+				reg, okReg := entries[id]
+				if !okReg {
+					t.Fatalf("missing %s plugin entry", id)
+				}
+				priority := reg.Get("priority")
+				if !priority.Exists() || priority.Type != ojson.Number || priority.Int() != want {
+					t.Fatalf("%s priority = %s (exists=%v, type=%v), want numeric runtime priority %d; entry=%s", id, priority.Raw, priority.Exists(), priority.Type, want, reg.Raw)
+				}
+			}
+			for _, unregisteredID := range []string{"configured-only", "scanned", "discovered-configured"} {
+				entry, okEntry := entries[unregisteredID]
+				if !okEntry {
+					t.Fatalf("missing %s plugin entry", unregisteredID)
+				}
+				if p := entry.Get("priority"); p.Exists() {
+					t.Fatalf("%s unregistered plugin exposed priority = %s; entry=%s", unregisteredID, p.Raw, entry.Raw)
+				}
+			}
+		})
+	}
+
+	t.Run("v0-deprecated-frozen", func(t *testing.T) {
+		entries := fetchEntries(t, router, "/v0/management/plugins")
+		for _, id := range []string{"registered", "zero-priority", "negative-priority", "configured-only", "scanned", "discovered-configured"} {
+			entry, okEntry := entries[id]
+			if !okEntry {
+				t.Fatalf("missing %s plugin entry on v0", id)
+			}
+			if p := entry.Get("priority"); p.Exists() {
+				t.Fatalf("deprecated v0 route exposed priority on %s: %s", id, entry.Raw)
+			}
+		}
+	})
+}
+
+func TestListPluginsUsesConfiguredStoreVersionWhenFilesCoexist(t *testing.T) {
+	t.Parallel()
+
+	pluginsDir := t.TempDir()
+	archDir := filepath.Join(pluginsDir, runtime.GOOS, runtime.GOARCH)
+	if errMkdirAll := os.MkdirAll(archDir, 0o755); errMkdirAll != nil {
+		t.Fatalf("MkdirAll(%s) error = %v", archDir, errMkdirAll)
+	}
+	extension := managementPluginExtension(runtime.GOOS)
+	pinnedPath := filepath.Join(archDir, "sample-provider-v0.1.0"+extension)
+	newerPath := filepath.Join(archDir, "sample-provider-v0.2.0"+extension)
+	for _, path := range []string{pinnedPath, newerPath} {
+		if errWriteFile := os.WriteFile(path, []byte("x"), 0o644); errWriteFile != nil {
+			t.Fatalf("WriteFile(%s) error = %v", path, errWriteFile)
+		}
+	}
+	h := &Handler{
+		cfg: &config.Config{
+			Plugins: config.PluginsConfig{
+				Enabled: true,
+				Dir:     pluginsDir,
+				Configs: map[string]config.PluginInstanceConfig{
+					"sample-provider": pluginConfigFromYAML(t, "enabled: true\nstore:\n  version: 0.1.0\n"),
+				},
+			},
+		},
+		configFilePath: writeTestConfigFile(t),
+	}
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v0/management/plugins", nil)
+
+	h.ListPlugins(c)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	var body pluginListResponse
+	if errDecode := json.Unmarshal(rec.Body.Bytes(), &body); errDecode != nil {
+		t.Fatalf("decode response: %v; body=%s", errDecode, rec.Body.String())
+	}
+	for _, entry := range body.Plugins {
+		if entry.ID != "sample-provider" {
+			continue
+		}
+		if entry.Path != pinnedPath || !entry.Configured || !entry.Enabled {
+			t.Fatalf("plugin entry = %#v, want pinned path %s", entry, pinnedPath)
+		}
+		return
+	}
+	t.Fatalf("sample-provider entry missing: %#v", body.Plugins)
 }
 
 func TestGetPluginConfigReturnsPreservedRawConfig(t *testing.T) {
@@ -462,20 +635,76 @@ func TestPatchPluginConfigMergesAndDeletesFields(t *testing.T) {
 	}
 }
 
+func TestDeletePluginRejectsUnresolvedPluginsDir(t *testing.T) {
+	workspace := t.TempDir()
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	t.Chdir(workspace)
+
+	literalPluginsDir := filepath.Join(workspace, "~", ".cli-proxy-api", "plugins")
+	targetDir := filepath.Join(literalPluginsDir, runtime.GOOS, runtime.GOARCH)
+	if errMkdir := os.MkdirAll(targetDir, 0o755); errMkdir != nil {
+		t.Fatalf("MkdirAll(%s) error = %v", targetDir, errMkdir)
+	}
+	target := filepath.Join(targetDir, "sample"+managementPluginExtension(runtime.GOOS))
+	if errWrite := os.WriteFile(target, []byte("library-data"), 0o644); errWrite != nil {
+		t.Fatalf("WriteFile(%s) error = %v", target, errWrite)
+	}
+	h := &Handler{
+		cfg: &config.Config{
+			Plugins: config.PluginsConfig{
+				Dir: "~/.cli-proxy-api/plugins",
+				Configs: map[string]config.PluginInstanceConfig{
+					"sample": pluginConfigFromYAML(t, "enabled: false\n"),
+				},
+			},
+		},
+		configFilePath: writeTestConfigFile(t),
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Params = gin.Params{{Key: "id", Value: "sample"}}
+	c.Request = httptest.NewRequest(http.MethodDelete, "/v0/management/plugins/sample", nil)
+
+	h.DeletePlugin(c)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusInternalServerError, rec.Body.String())
+	}
+	var body map[string]any
+	if errDecode := json.Unmarshal(rec.Body.Bytes(), &body); errDecode != nil {
+		t.Fatalf("Unmarshal() error = %v; body=%s", errDecode, rec.Body.String())
+	}
+	if body["error"] != "plugin_directory_invalid" {
+		t.Fatalf("error = %#v, want plugin_directory_invalid", body["error"])
+	}
+	if _, errStat := os.Stat(target); errStat != nil {
+		t.Fatalf("literal tilde target stat error = %v, want retained", errStat)
+	}
+	if _, configured := h.cfg.Plugins.Configs["sample"]; !configured {
+		t.Fatal("plugin config removed after directory resolution failure")
+	}
+}
+
 func TestDeletePluginRemovesDiscoveredFileAndConfig(t *testing.T) {
 	t.Parallel()
 
 	pluginsDir := writeManagementPluginFile(t, "sample")
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if errWrite := os.WriteFile(configPath, []byte("plugins:\n  configs:\n    sample:\n      enabled: true\n      mode: safe\n    keep:\n      enabled: true\n      mode: retained\n"), 0o600); errWrite != nil {
+		t.Fatalf("failed to write test config: %v", errWrite)
+	}
 	h := &Handler{
 		cfg: &config.Config{
 			Plugins: config.PluginsConfig{
 				Dir: pluginsDir,
 				Configs: map[string]config.PluginInstanceConfig{
 					"sample": pluginConfigFromYAML(t, "enabled: true\nmode: safe\n"),
+					"keep":   pluginConfigFromYAML(t, "enabled: true\nmode: retained\n"),
 				},
 			},
 		},
-		configFilePath: writeTestConfigFile(t),
+		configFilePath: configPath,
 	}
 	reloads := make(chan *config.Config, 1)
 	releaseReload := make(chan struct{})
@@ -517,6 +746,20 @@ func TestDeletePluginRemovesDiscoveredFileAndConfig(t *testing.T) {
 	if _, ok := h.cfg.Plugins.Configs["sample"]; ok {
 		t.Fatal("plugin config still exists after delete")
 	}
+	if _, ok := h.cfg.Plugins.Configs["keep"]; !ok {
+		t.Fatal("retained plugin config was removed")
+	}
+	data, errReadConfig := os.ReadFile(configPath)
+	if errReadConfig != nil {
+		t.Fatalf("failed to read saved config: %v", errReadConfig)
+	}
+	text := string(data)
+	if strings.Contains(text, "sample:") || strings.Contains(text, "mode: safe") {
+		t.Fatalf("saved config still contains removed plugin:\n%s", text)
+	}
+	if !strings.Contains(text, "keep:") || !strings.Contains(text, "mode: retained") {
+		t.Fatalf("saved config lost retained plugin:\n%s", text)
+	}
 	if _, errStat := os.Stat(path); !os.IsNotExist(errStat) {
 		t.Fatalf("plugin file stat error = %v, want not exist", errStat)
 	}
@@ -533,6 +776,55 @@ func TestDeletePluginRemovesDiscoveredFileAndConfig(t *testing.T) {
 	}
 	close(releaseReload)
 	waitForReloadDone(t, reloadDone)
+}
+
+func TestDeletePluginUsesConfiguredStoreVersionWhenFilesCoexist(t *testing.T) {
+	t.Parallel()
+
+	pluginsDir := t.TempDir()
+	archDir := filepath.Join(pluginsDir, runtime.GOOS, runtime.GOARCH)
+	if errMkdirAll := os.MkdirAll(archDir, 0o755); errMkdirAll != nil {
+		t.Fatalf("MkdirAll(%s) error = %v", archDir, errMkdirAll)
+	}
+	extension := managementPluginExtension(runtime.GOOS)
+	pinnedPath := filepath.Join(archDir, "sample-provider-v0.1.0"+extension)
+	newerPath := filepath.Join(archDir, "sample-provider-v0.2.0"+extension)
+	for _, path := range []string{pinnedPath, newerPath} {
+		if errWriteFile := os.WriteFile(path, []byte("x"), 0o644); errWriteFile != nil {
+			t.Fatalf("WriteFile(%s) error = %v", path, errWriteFile)
+		}
+	}
+	h := &Handler{
+		cfg: &config.Config{
+			Plugins: config.PluginsConfig{
+				Dir: pluginsDir,
+				Configs: map[string]config.PluginInstanceConfig{
+					"sample-provider": pluginConfigFromYAML(t, "enabled: true\nstore:\n  version: 0.1.0\n"),
+				},
+			},
+		},
+		configFilePath: writeTestConfigFile(t),
+	}
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Params = gin.Params{{Key: "id", Value: "sample-provider"}}
+	c.Request = httptest.NewRequest(http.MethodDelete, "/v0/management/plugins/sample-provider", nil)
+
+	h.DeletePlugin(c)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if _, ok := h.cfg.Plugins.Configs["sample-provider"]; ok {
+		t.Fatal("plugin config still exists after delete")
+	}
+	if _, errStat := os.Stat(pinnedPath); !os.IsNotExist(errStat) {
+		t.Fatalf("pinned plugin stat error = %v, want not exist", errStat)
+	}
+	if _, errStat := os.Stat(newerPath); errStat != nil {
+		t.Fatalf("newer plugin stat error = %v, want still exists", errStat)
+	}
 }
 
 func TestDeletePluginReturnsNotFoundForUnknownPlugin(t *testing.T) {
@@ -561,6 +853,7 @@ func TestPluginDisplayFieldsEscapeHTML(t *testing.T) {
 	fields := pluginConfigFields([]pluginapi.ConfigField{{
 		Name:        `<img src=x onerror=alert(1)>`,
 		Type:        pluginapi.ConfigFieldTypeEnum,
+		Default:     "safe & sound",
 		EnumValues:  []string{`<fast>`, `safe & sound`},
 		Description: `"quoted" 'single' <b>mode</b>`,
 	}})
@@ -572,6 +865,45 @@ func TestPluginDisplayFieldsEscapeHTML(t *testing.T) {
 	}
 	if fields[0].EnumValues[0] != html.EscapeString(`<fast>`) || fields[0].EnumValues[1] != html.EscapeString(`safe & sound`) {
 		t.Fatalf("enum values = %#v, want escaped values", fields[0].EnumValues)
+	}
+	if fields[0].Default != html.EscapeString(`safe & sound`) {
+		t.Fatalf("field default = %#v, want escaped default", fields[0].Default)
+	}
+
+	nested := pluginConfigFields([]pluginapi.ConfigField{
+		{
+			Name: "scalar",
+			Type: pluginapi.ConfigFieldTypeInteger,
+			Default: map[string]any{
+				"tier":    `<img src=x onerror=alert(1)>`,
+				"options": []any{`<b>x</b>`, float64(2), true, nil},
+			},
+		},
+		{
+			Name:    "count",
+			Type:    pluginapi.ConfigFieldTypeInteger,
+			Default: float64(3),
+		},
+	})
+	if len(nested) != 2 {
+		t.Fatalf("nested fields len = %d, want 2", len(nested))
+	}
+	nestedDefault, ok := nested[0].Default.(map[string]any)
+	if !ok {
+		t.Fatalf("nested default type = %T, want map[string]any", nested[0].Default)
+	}
+	if nestedDefault["tier"] != html.EscapeString(`<img src=x onerror=alert(1)>`) {
+		t.Fatalf("nested default tier = %#v, want escaped", nestedDefault["tier"])
+	}
+	options, ok := nestedDefault["options"].([]any)
+	if !ok || len(options) != 4 {
+		t.Fatalf("nested options = %#v, want []any with 4 items", nestedDefault["options"])
+	}
+	if options[0] != html.EscapeString(`<b>x</b>`) || options[1] != float64(2) || options[2] != true || options[3] != nil {
+		t.Fatalf("nested options = %#v, want escaped string and preserved non-strings", options)
+	}
+	if nested[1].Default != float64(3) {
+		t.Fatalf("numeric default = %#v, want preserved", nested[1].Default)
 	}
 	if fields[0].Description != html.EscapeString(`"quoted" 'single' <b>mode</b>`) {
 		t.Fatalf("description = %q, want escaped", fields[0].Description)

@@ -7,8 +7,8 @@ const (
 	// Gemini represents the Google Gemini provider identifier.
 	Gemini = "gemini"
 
-	// GeminiCLI represents the Google Gemini CLI provider identifier.
-	GeminiCLI = "gemini-cli"
+	// GeminiInteractions represents the native Google Interactions API provider identifier.
+	GeminiInteractions = "gemini-interactions"
 
 	// Codex represents the OpenAI Codex provider identifier.
 	Codex = "codex"
@@ -30,4 +30,10 @@ const (
 
 	// Kilo represents the Kilo AI provider identifier.
 	Kilo = "kilo"
+
+	// Interactions represents the Google Interactions API format identifier.
+	Interactions = "interactions"
+
+	// GoogleUltra represents the Google AI Ultra OAuth provider identifier.
+	GoogleUltra = "google-ultra"
 )

@@ -10,8 +10,8 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 func TestRequestGitLabPATToken_SavesAuthRecord(t *testing.T) {
@@ -59,7 +59,9 @@ func TestRequestGitLabPATToken_SavesAuthRecord(t *testing.T) {
 	defer upstream.Close()
 
 	store := &memoryAuthStore{}
-	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, coreauth.NewManager(nil, nil, nil))
+	// No auth manager: saveTokenRecord re-registers saved credentials from their file
+	// path, which the in-memory store does not write.
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, nil)
 	h.tokenStore = store
 
 	rec := httptest.NewRecorder()
